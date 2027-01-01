@@ -299,7 +299,10 @@ apiRouter.get('/postback/cpx', async (req, res) => {
     return res.status(400).send('Missing params');
   }
 
-  if (CPX_SECURE_HASH && hash) {
+  if (CPX_SECURE_HASH) {
+    if (!hash) {
+      return res.status(403).send('Missing hash');
+    }
     const expected = crypto
       .createHash('md5')
       .update(`${trans_id}-${CPX_SECURE_HASH}`)
