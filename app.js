@@ -8,10 +8,20 @@ const crypto = require('crypto');
 const app = express();
 app.use(express.json());
 
+// Basic CORS for browser / WebView frontend
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', '*');
+  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
+  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+
 // Environment Variables
 const PORT = Number(process.env.PORT || 3000);
 const JWT_SECRET = process.env.JWT_SECRET;
 const CPX_SECURE_HASH = process.env.CPX_SECURE_HASH || '';
+const ADMIN_SEED_KEY = process.env.ADMIN_SEED_KEY || '';
 
 function parsePositiveNumber(val, fallback) {
   const n = Number(val);
@@ -83,6 +93,41 @@ function parseId(raw) {
   return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
+// Auto-create missing PTC tables & seed 1 starter ad if empty
+async function ensureSchemaAndSeed(client) {
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS ptc_ads (
+      id SERIAL PRIMARY KEY,
+      title TEXT NOT NULL,
+      target_url TEXT NOT NULL,
+      duration_seconds INTEGER NOT NULL DEFAULT 5,
+      reward_coins NUMERIC(12, 2) NOT NULL DEFAULT 10,
+      is_active BOOLEAN NOT NULL DEFAULT TRUE
+    )
+  `);
+
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS ptc_logs (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      ad_id INTEGER NOT NULL REFERENCES ptc_ads(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'started',
+      started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      completed_at TIMESTAMPTZ
+    )
+  `);
+
+  const countRes = await client.query('SELECT COUNT(*)::int AS cnt FROM ptc_ads');
+  if (countRes.rows[0].cnt === 0) {
+    await client.query(
+      `INSERT INTO ptc_ads (title, target_url, duration_seconds, reward_coins, is_active)
+       VALUES ($1, $2, $3, $4, TRUE)`,
+      ['Starter PTC Ad', 'https://example.com', 5, 25]
+    );
+    console.log('Seeded default PTC ad.');
+  }
+}
+
 // Health Check Route
 app.get('/health', async (req, res) => {
   try {
@@ -95,6 +140,30 @@ app.get('/health', async (req, res) => {
 
 // ================= API ROUTES =================
 const apiRouter = express.Router();
+
+// Optional Seed Route (if you want to add more ads via reqbin)
+apiRouter.post('/admin/seed-ad', async (req, res) => {
+  if (ADMIN_SEED_KEY && req.headers['x-seed-key'] !== ADMIN_SEED_KEY) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  const { title, target_url, duration_seconds, reward_coins } = req.body || {};
+  try {
+    const result = await pool.query(
+      `INSERT INTO ptc_ads (title, target_url, duration_seconds, reward_coins, is_active)
+       VALUES ($1, $2, $3, $4, TRUE)
+       RETURNING id, title, target_url, duration_seconds, reward_coins, is_active`,
+      [
+        title || 'Demo Ad',
+        target_url || 'https://example.com',
+        Number(duration_seconds) || 5,
+        Number(reward_coins) || 10
+      ]
+    );
+    return res.status(201).json({ ok: true, ad: result.rows[0] });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
 
 // Register + Referral Link
 apiRouter.post('/auth/register', async (req, res) => {
@@ -449,7 +518,8 @@ async function start() {
   const client = await pool.connect();
   try {
     await client.query('SELECT 1');
-    console.log('PostgreSQL connected successfully.');
+    await ensureSchemaAndSeed(client);
+    console.log('PostgreSQL connected & PTC tables/seed ready.');
   } finally {
     client.release();
   }
