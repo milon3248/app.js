@@ -12,9 +12,18 @@ app.use(express.json());
 const PORT = Number(process.env.PORT || 3000);
 const JWT_SECRET = process.env.JWT_SECRET;
 const CPX_SECURE_HASH = process.env.CPX_SECURE_HASH || '';
-const COINS_PER_USD = Number(process.env.COINS_PER_USD || 1000);
-const MIN_WITHDRAW_COINS = Number(process.env.MIN_WITHDRAW_COINS || 1000);
-const REFERRAL_COMMISSION_RATE = Number(process.env.REFERRAL_COMMISSION_RATE || 0.05);
+
+function parsePositiveNumber(val, fallback) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+const COINS_PER_USD = parsePositiveNumber(process.env.COINS_PER_USD, 1000);
+const MIN_WITHDRAW_COINS = parsePositiveNumber(process.env.MIN_WITHDRAW_COINS, 1000);
+const REFERRAL_COMMISSION_RATE = Math.min(
+  Math.max(Number(process.env.REFERRAL_COMMISSION_RATE ?? 0.05), 0),
+  1
+);
 
 if (!JWT_SECRET) {
   console.error('FATAL: JWT_SECRET is missing in environment variables.');
@@ -49,7 +58,7 @@ const pool = process.env.DATABASE_URL
 // Helper: Auth Middleware
 function authMiddleware(req, res, next) {
   const authHeader = req.headers.authorization || '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
   if (!token) return res.status(401).json({ error: 'Unauthorized' });
 
   try {
@@ -67,12 +76,19 @@ function makeRefCode(username) {
   return `${clean}${rand}`;
 }
 
+// Helper: Positive Integer ID Check
+function parseId(raw) {
+  if (!/^\d+$/.test(String(raw || ''))) return null;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
 // Health Check Route
 app.get('/health', async (req, res) => {
   try {
     await pool.query('SELECT 1');
     res.status(200).json({ ok: true, db: 'up', coins_per_usd: COINS_PER_USD });
-  } catch (err) {
+  } catch {
     res.status(500).json({ ok: false, db: 'down' });
   }
 });
@@ -95,22 +111,22 @@ apiRouter.post('/auth/register', async (req, res) => {
     if (referral_code) {
       const refRes = await client.query(
         'SELECT id FROM users WHERE referral_code = $1',
-        [referral_code.trim().toUpperCase()]
+        [String(referral_code).trim().toUpperCase()]
       );
       if (refRes.rows.length > 0) {
         referredBy = refRes.rows[0].id;
       }
     }
 
-    const passwordHash = await bcrypt.hash(password, 10);
-    const ownRefCode = makeRefCode(username);
+    const passwordHash = await bcrypt.hash(String(password), 10);
+    const ownRefCode = makeRefCode(String(username));
     const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip;
 
     const insertRes = await client.query(
       `INSERT INTO users (username, email, password_hash, referral_code, referred_by, last_ip)
        VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING id, username, email, coin_balance, referral_code, referred_by`,
-      [username.trim(), email.trim().toLowerCase(), passwordHash, ownRefCode, referredBy, ip]
+      [String(username).trim(), String(email).trim().toLowerCase(), passwordHash, ownRefCode, referredBy, ip]
     );
 
     await client.query('COMMIT');
@@ -140,7 +156,7 @@ apiRouter.post('/auth/login', async (req, res) => {
     const result = await pool.query(
       `SELECT id, username, email, password_hash, role, coin_balance, referral_code, is_banned
        FROM users WHERE email = $1`,
-      [email.trim().toLowerCase()]
+      [String(email).trim().toLowerCase()]
     );
 
     if (result.rows.length === 0) {
@@ -152,7 +168,7 @@ apiRouter.post('/auth/login', async (req, res) => {
       return res.status(403).json({ error: 'Account is suspended' });
     }
 
-    const ok = await bcrypt.compare(password, user.password_hash);
+    const ok = await bcrypt.compare(String(password), user.password_hash);
     if (!ok) {
       return res.status(401).json({ error: 'Invalid credentials' });
     }
@@ -203,7 +219,9 @@ apiRouter.get('/ptc/ads', authMiddleware, async (req, res) => {
 
 // Start PTC Ad View
 apiRouter.post('/ptc/:adId/start', authMiddleware, async (req, res) => {
-  const adId = Number(req.params.adId);
+  const adId = parseId(req.params.adId);
+  if (!adId) return res.status(400).json({ error: 'Invalid adId' });
+
   try {
     const adRes = await pool.query(
       'SELECT id, duration_seconds FROM ptc_ads WHERE id = $1 AND is_active = TRUE',
@@ -228,7 +246,9 @@ apiRouter.post('/ptc/:adId/start', authMiddleware, async (req, res) => {
 
 // Complete PTC Ad + Referral Commission
 apiRouter.post('/ptc/:logId/complete', authMiddleware, async (req, res) => {
-  const logId = Number(req.params.logId);
+  const logId = parseId(req.params.logId);
+  if (!logId) return res.status(400).json({ error: 'Invalid logId' });
+
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -253,7 +273,7 @@ apiRouter.post('/ptc/:logId/complete', authMiddleware, async (req, res) => {
     }
 
     const elapsedSec = (Date.now() - new Date(row.started_at).getTime()) / 1000;
-    if (elapsedSec < row.duration_seconds) {
+    if (elapsedSec < Number(row.duration_seconds)) {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'Timer not finished yet' });
     }
@@ -267,16 +287,23 @@ apiRouter.post('/ptc/:logId/complete', authMiddleware, async (req, res) => {
 
     const userRes = await client.query(
       `UPDATE users SET coin_balance = coin_balance + $1
-       WHERE id = $2 RETURNING referred_by, coin_balance`,
+       WHERE id = $2 AND is_banned = FALSE
+       RETURNING referred_by, coin_balance`,
       [reward, req.user.id]
     );
 
+    if (userRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'Account suspended or not found' });
+    }
+
     const referrerId = userRes.rows[0].referred_by;
-    if (referrerId && REFERRAL_COMMISSION_RATE > 0) {
+    if (referrerId && referrerId !== req.user.id && REFERRAL_COMMISSION_RATE > 0) {
       const commission = Number((reward * REFERRAL_COMMISSION_RATE).toFixed(2));
       if (commission > 0) {
         await client.query(
-          `UPDATE users SET coin_balance = coin_balance + $1 WHERE id = $2`,
+          `UPDATE users SET coin_balance = coin_balance + $1
+           WHERE id = $2 AND is_banned = FALSE`,
           [commission, referrerId]
         );
       }
@@ -295,26 +322,23 @@ apiRouter.post('/ptc/:logId/complete', authMiddleware, async (req, res) => {
 // Offerwall Postback (CPX-style idempotent callback)
 apiRouter.get('/postback/cpx', async (req, res) => {
   const { user_id, trans_id, amount_coins, hash } = req.query || {};
-  if (!user_id || !trans_id || !amount_coins) {
-    return res.status(400).send('Missing params');
+  const userId = parseId(user_id);
+  const reward = Number(amount_coins);
+
+  if (!userId || !trans_id || !Number.isFinite(reward) || reward <= 0) {
+    return res.status(400).send('Invalid params');
   }
 
   if (CPX_SECURE_HASH) {
-    if (!hash) {
-      return res.status(403).send('Missing hash');
-    }
+    if (!hash) return res.status(403).send('Missing hash');
     const expected = crypto
       .createHash('md5')
-      .update(`${trans_id}-${CPX_SECURE_HASH}`)
+      .update(`${String(trans_id)}-${CPX_SECURE_HASH}`)
       .digest('hex');
-    if (expected !== String(hash).toLowerCase()) {
+    const actual = String(hash).toLowerCase();
+    if (actual.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(actual), Buffer.from(expected))) {
       return res.status(403).send('Invalid hash');
     }
-  }
-
-  const reward = Number(amount_coins);
-  if (!Number.isFinite(reward) || reward <= 0) {
-    return res.status(400).send('Invalid amount');
   }
 
   const client = await pool.connect();
@@ -324,9 +348,9 @@ apiRouter.get('/postback/cpx', async (req, res) => {
     const txRes = await client.query(
       `INSERT INTO offer_transactions (user_id, provider, tx_id, reward_coins)
        VALUES ($1, 'cpx', $2, $3)
-       ON CONFLICT (tx_id) DO NOTHING
+       ON CONFLICT (provider, tx_id) DO NOTHING
        RETURNING id`,
-      [Number(user_id), String(trans_id), reward]
+      [userId, String(trans_id), reward]
     );
 
     if (txRes.rows.length === 0) {
@@ -336,8 +360,9 @@ apiRouter.get('/postback/cpx', async (req, res) => {
 
     const userRes = await client.query(
       `UPDATE users SET coin_balance = coin_balance + $1
-       WHERE id = $2 RETURNING referred_by`,
-      [reward, Number(user_id)]
+       WHERE id = $2 AND is_banned = FALSE
+       RETURNING referred_by`,
+      [reward, userId]
     );
 
     if (userRes.rows.length === 0) {
@@ -346,11 +371,12 @@ apiRouter.get('/postback/cpx', async (req, res) => {
     }
 
     const referrerId = userRes.rows[0].referred_by;
-    if (referrerId && REFERRAL_COMMISSION_RATE > 0) {
+    if (referrerId && referrerId !== userId && REFERRAL_COMMISSION_RATE > 0) {
       const commission = Number((reward * REFERRAL_COMMISSION_RATE).toFixed(2));
       if (commission > 0) {
         await client.query(
-          `UPDATE users SET coin_balance = coin_balance + $1 WHERE id = $2`,
+          `UPDATE users SET coin_balance = coin_balance + $1
+           WHERE id = $2 AND is_banned = FALSE`,
           [commission, referrerId]
         );
       }
